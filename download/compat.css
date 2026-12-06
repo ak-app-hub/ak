@@ -3733,7 +3733,10 @@ body:not(#\#):not(#\#) {
 
 .after\:-inset-2:not(#\#):not(#\#):not(#\#):not(#\#):after {
     content: var(--tw-content);
-    inset: calc(var(--spacing) * -2);
+    top: calc(var(--spacing) * -2);
+    right: calc(var(--spacing) * -2);
+    bottom: calc(var(--spacing) * -2);
+    left: calc(var(--spacing) * -2);
   }
 
 .after\:inset-y-0:not(#\#):not(#\#):not(#\#):not(#\#):after {

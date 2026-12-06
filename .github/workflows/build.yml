@@ -26,6 +26,7 @@ jobs:
           css=(await postcss([layers()]).process(css,{from:undefined})).css;
           const root=postcss.parse(css);
           root.walkAtRules('supports',a=>{ if(a.params.includes('-webkit-hyphens')) a.replaceWith(a.nodes); });
+          root.walkDecls('inset',d=>{ const v=d.value.trim(); if(v.split(/\s+/).length===1 || /^calc\(.*\)$/.test(v) || /^var\(.*\)$/.test(v)){ for(const s of ['top','right','bottom','left']) d.before({prop:s,value:v}); d.remove(); } });
           fs.writeFileSync(process.argv[2],root.toString());
           JS
           cd $GITHUB_WORKSPACE
@@ -71,6 +72,7 @@ jobs:
           import android.webkit.WebViewClient;
 
           public class MainActivity extends Activity {
+              private static final String SHIM = "(function(){if(window.__akfix)return;window.__akfix=1;var ar=false;try{ar=CSS.supports('aspect-ratio','1/1')}catch(e){}function ratio(c){var i=c.indexOf('aspect-[');if(i>=0){var j=c.indexOf(']',i);var p=c.substring(i+8,j).split('/');var w=parseFloat(p[0]),h=parseFloat(p[1]);if(w>0&&h>0)return h/w}if(c.indexOf('aspect-video')>=0)return 9/16;if(c.indexOf('aspect-square')>=0)return 1;return 0}function ld(){this.style.opacity='1'}function fix(){var im=document.getElementsByTagName('img');for(var i=0;i<im.length;i++){var m=im[i];try{if(m.loading!=='eager'){m.loading='eager';m.setAttribute('loading','eager')}}catch(e){}if(m.complete&&m.naturalWidth>0){m.style.opacity='1'}else if(!m.__ak){m.__ak=1;m.addEventListener('load',ld)}}if(!ar){var el=document.querySelectorAll('[class*=aspect-]');for(var k=0;k<el.length;k++){var e=el[k];var c=typeof e.className==='string'?e.className:'';var r=ratio(c);if(r&&e.clientWidth>0&&(e.__akh||e.clientHeight<5)){e.__akh=1;e.style.height=Math.round(e.clientWidth*r)+'px'}}}}fix();setInterval(fix,700);window.addEventListener('resize',fix)})();";
               private File imgDir;
 
               private static byte[] getBytes(String u) throws Exception {
@@ -225,10 +227,14 @@ jobs:
                           } catch (Exception e) { return null; }
                       }
                       @Override
+                      public void onPageFinished(WebView view, String url) {
+                          super.onPageFinished(view, url);
+                          if (oldEngine) { try { view.evaluateJavascript(SHIM, null); } catch (Exception e) {} }
+                      }
+                      @Override
                       public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest req) {
                           WebResourceResponse r = compat(req.getUrl());
-                          if (r == null) r = img(req.getUrl());
-                          return r != null ? r : super.shouldInterceptRequest(view, req);
+                                  return r != null ? r : super.shouldInterceptRequest(view, req);
                       }
                       @Override
                       public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest req) {
@@ -264,7 +270,6 @@ jobs:
                   w.setFocusableInTouchMode(true);
                   w.requestFocus();
                   setContentView(w);
-                  prefetch();
                   if (b != null) { w.restoreState(b); } else { w.loadUrl(HOME); }
               }
 
@@ -309,5 +314,5 @@ jobs:
           git config user.name github-actions
           git config user.email actions@users.noreply.github.com
           git add download/AK.apk download/index.html download/compat.css
-          git commit -m "build: AK.apk v5 (poster disk cache + prefetch)" || echo nothing
+          git commit -m "build: AK.apk v6 (no image interception, old-WebView image and layout shim)" || echo nothing
           git push

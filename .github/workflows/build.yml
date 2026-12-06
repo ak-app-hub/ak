@@ -57,11 +57,115 @@ jobs:
           import java.io.ByteArrayOutputStream;
           import java.net.HttpURLConnection;
           import java.net.URL;
+          import java.io.File;
+          import java.io.FileInputStream;
+          import java.io.FileOutputStream;
+          import java.util.HashMap;
+          import java.util.LinkedHashSet;
+          import java.util.Map;
+          import java.util.Set;
+          import java.util.regex.Matcher;
+          import java.util.regex.Pattern;
           import android.webkit.WebSettings;
           import android.webkit.WebView;
           import android.webkit.WebViewClient;
 
           public class MainActivity extends Activity {
+              private File imgDir;
+
+              private static byte[] getBytes(String u) throws Exception {
+                  HttpURLConnection c = (HttpURLConnection) new URL(u).openConnection();
+                  c.setConnectTimeout(10000);
+                  c.setReadTimeout(25000);
+                  InputStream in = c.getInputStream();
+                  ByteArrayOutputStream o = new ByteArrayOutputStream();
+                  byte[] buf = new byte[16384];
+                  int n;
+                  while ((n = in.read(buf)) > 0) o.write(buf, 0, n);
+                  in.close();
+                  return o.toByteArray();
+              }
+
+              private File imgFile(String path) {
+                  return new File(imgDir, path.replaceAll("[^A-Za-z0-9.]", "_"));
+              }
+
+              private boolean fetchImg(String path) {
+                  try {
+                      File f = imgFile(path);
+                      if (f.exists() && f.length() > 0) return true;
+                      byte[] d = getBytes("https://pixel-perfect-replay-12144.lovable.app" + path);
+                      if (d.length < 200) return false;
+                      File t = new File(imgDir, f.getName() + "." + Thread.currentThread().getId() + ".tmp");
+                      FileOutputStream o = new FileOutputStream(t);
+                      o.write(d);
+                      o.close();
+                      if (!t.renameTo(f)) t.delete();
+                      return f.exists();
+                  } catch (Exception e) { return false; }
+              }
+
+              private WebResourceResponse img(Uri u) {
+                  try {
+                      if (!inApp(u)) return null;
+                      String p = u.getPath();
+                      if (p == null || !p.startsWith("/__l5e/assets-v1/")) return null;
+                      String lp = p.toLowerCase();
+                      if (!(lp.endsWith(".webp") || lp.endsWith(".png") || lp.endsWith(".jpg") || lp.endsWith(".jpeg"))) return null;
+                      if (!fetchImg(p)) return null;
+                      String mime = lp.endsWith(".webp") ? "image/webp" : (lp.endsWith(".png") ? "image/png" : "image/jpeg");
+                      Map<String, String> h = new HashMap<String, String>();
+                      h.put("Access-Control-Allow-Origin", "*");
+                      h.put("Cache-Control", "public, max-age=31536000");
+                      return new WebResourceResponse(mime, null, 200, "OK", h, new FileInputStream(imgFile(p)));
+                  } catch (Exception e) { return null; }
+              }
+
+              private void prefetch() {
+                  new Thread(new Runnable() {
+                      public void run() {
+                          try {
+                              android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND);
+                              Thread.sleep(4000);
+                              final Set<String> paths = new LinkedHashSet<String>();
+                              Pattern ip = Pattern.compile("/__l5e/assets-v1/[A-Za-z0-9/_.-]+\\.(?:webp|png|jpg|jpeg)");
+                              String html = new String(getBytes(HOME), "UTF-8");
+                              Matcher mi = ip.matcher(html);
+                              while (mi.find()) paths.add(mi.group());
+                              Matcher mj = Pattern.compile("/assets/[A-Za-z0-9_.-]+\\.js").matcher(html);
+                              Set<String> js = new LinkedHashSet<String>();
+                              while (mj.find()) js.add(mj.group());
+                              for (String j : js) {
+                                  try {
+                                      String body = new String(getBytes("https://pixel-perfect-replay-12144.lovable.app" + j), "UTF-8");
+                                      Matcher m2 = ip.matcher(body);
+                                      while (m2.find()) paths.add(m2.group());
+                                  } catch (Exception e) {}
+                              }
+                              final java.util.List<String> list = new java.util.ArrayList<String>(paths);
+                              if (list.size() > 300) return;
+                              final int[] idx = new int[]{0};
+                              Thread[] ts = new Thread[3];
+                              for (int t = 0; t < ts.length; t++) {
+                                  ts[t] = new Thread(new Runnable() {
+                                      public void run() {
+                                          while (true) {
+                                              String p;
+                                              synchronized (idx) {
+                                                  if (idx[0] >= list.size()) return;
+                                                  p = list.get(idx[0]++);
+                                              }
+                                              fetchImg(p);
+                                          }
+                                      }
+                                  });
+                                  ts[t].start();
+                              }
+                          } catch (Exception e) {}
+                      }
+                  }).start();
+              }
+
               private static final String HOME = "https://pixel-perfect-replay-12144.lovable.app/";
               private static final String COMPAT = "https://ak-app-hub.github.io/ak/download/compat.css";
               private static byte[] compatBytes;
@@ -83,6 +187,8 @@ jobs:
               public void onCreate(Bundle b) {
                   super.onCreate(b);
                   getWindow().addFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN);
+                  imgDir = new File(getFilesDir(), "imgcache");
+                  imgDir.mkdirs();
                   w = new WebView(this);
                   w.setBackgroundColor(Color.parseColor("#06080f"));
                   WebSettings st = w.getSettings();
@@ -121,6 +227,7 @@ jobs:
                       @Override
                       public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest req) {
                           WebResourceResponse r = compat(req.getUrl());
+                          if (r == null) r = img(req.getUrl());
                           return r != null ? r : super.shouldInterceptRequest(view, req);
                       }
                       @Override
@@ -157,6 +264,7 @@ jobs:
                   w.setFocusableInTouchMode(true);
                   w.requestFocus();
                   setContentView(w);
+                  prefetch();
                   if (b != null) { w.restoreState(b); } else { w.loadUrl(HOME); }
               }
 
@@ -201,5 +309,5 @@ jobs:
           git config user.name github-actions
           git config user.email actions@users.noreply.github.com
           git add download/AK.apk download/index.html download/compat.css
-          git commit -m "build: AK.apk v4 (compat CSS for old TV WebView)" || echo nothing
+          git commit -m "build: AK.apk v5 (poster disk cache + prefetch)" || echo nothing
           git push

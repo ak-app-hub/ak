@@ -33,6 +33,47 @@ jobs:
           node /tmp/cp/compat.mjs download/compat.css
           ls -l download/compat.css
           grep -c '@layer' download/compat.css || true
+      - name: Build legacy JS for old WebViews
+        run: |
+          mkdir -p /tmp/leg && cd /tmp/leg && npm init -y >/dev/null && npm i esbuild
+          cat > prelude.js <<'PRE'
+          try{
+          if(!Object.hasOwn)Object.hasOwn=function(o,k){return Object.prototype.hasOwnProperty.call(o,k)};
+          if(!Array.prototype.at)Array.prototype.at=function(n){n=Math.trunc(n)||0;if(n<0)n+=this.length;return this[n]};
+          if(!String.prototype.at)String.prototype.at=function(n){n=Math.trunc(n)||0;if(n<0)n+=this.length;return n>=0&&n<this.length?this.charAt(n):undefined};
+          if(!Array.prototype.findLast)Array.prototype.findLast=function(f,t){for(var i=this.length-1;i>=0;i--){if(f.call(t,this[i],i,this))return this[i]}return undefined};
+          if(!Array.prototype.findLastIndex)Array.prototype.findLastIndex=function(f,t){for(var i=this.length-1;i>=0;i--){if(f.call(t,this[i],i,this))return i}return -1};
+          if(!window.structuredClone)window.structuredClone=function(o){return o===undefined?o:JSON.parse(JSON.stringify(o))};
+          if(window.AbortSignal&&!AbortSignal.timeout)AbortSignal.timeout=function(ms){var c=new AbortController();setTimeout(function(){c.abort()},ms);return c.signal};
+          if(window.crypto&&!crypto.randomUUID)crypto.randomUUID=function(){return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g,function(c){var r=Math.random()*16|0;return (c=='x'?r:(r&3|8)).toString(16)})};
+          if(!Promise.withResolvers)Promise.withResolvers=function(){var a,b;var p=new Promise(function(x,y){a=x;b=y});return {promise:p,resolve:a,reject:b}};
+          }catch(e){}
+          PRE
+          cat > gen.mjs <<'GEN'
+          import fs from 'fs'; import esbuild from 'esbuild';
+          const base='https://pixel-perfect-replay-12144.lovable.app';
+          const out=process.argv[2]; fs.rmSync(out,{recursive:true,force:true}); fs.mkdirSync(out,{recursive:true});
+          const prelude=fs.readFileSync(process.argv[3],'utf8');
+          const seen=new Set(), queue=[];
+          const html=await (await fetch(base+'/')).text();
+          for(const m of html.matchAll(/\/assets\/([A-Za-z0-9_.-]+\.js)/g)) queue.push(m[1]);
+          let ok=0,bad=0;
+          while(queue.length){
+            const n=queue.shift(); if(seen.has(n)) continue; seen.add(n);
+            const r=await fetch(base+'/assets/'+n); if(!r.ok){continue;}
+            const ct=r.headers.get('content-type')||''; if(!/javascript/.test(ct)){continue;}
+            const src=await r.text();
+            for(const m of src.matchAll(/[A-Za-z0-9_-]+-[A-Za-z0-9_-]{6,}\.js/g)) if(!seen.has(m[0])) queue.push(m[0]);
+            try{
+              const t=await esbuild.transform(src,{target:'chrome64',format:'esm',minify:true,loader:'js',legalComments:'none'});
+              fs.writeFileSync(out+'/'+n,prelude+'\n'+t.code); ok++;
+            }catch(e){ bad++; console.error('FAIL',n,String(e.message).slice(0,300)); }
+          }
+          console.log('legacy files',ok,'failed',bad);
+          GEN
+          cd $GITHUB_WORKSPACE
+          node /tmp/leg/gen.mjs download/legacy /tmp/leg/prelude.js
+          ls download/legacy | wc -l
       - name: Build and sign AK.apk v3 (in-app WebView)
         run: |
           cat download/ak1.b64 download/ak2.b64 | tr -d '\n\r ' | base64 -d > /tmp/old.apk
@@ -64,7 +105,12 @@ jobs:
           import android.webkit.WebSettings;
           import android.webkit.WebView;
           import android.webkit.WebViewClient;
+          import android.content.SharedPreferences;
           import android.widget.FrameLayout;
+          import android.widget.Toast;
+          import java.util.HashMap;
+          import java.util.Map;
+          import java.util.concurrent.ConcurrentHashMap;
           import android.widget.TextView;
           import java.io.ByteArrayInputStream;
           import java.io.ByteArrayOutputStream;
@@ -88,6 +134,11 @@ jobs:
               private View cv;
               private WebChromeClient.CustomViewCallback cb;
               private final ArrayList<String> logs = new ArrayList<String>();
+              private static final String LEG = "https://ak-app-hub.github.io/ak/download/legacy/";
+              private static final ConcurrentHashMap<String, byte[]> legacy = new ConcurrentHashMap<String, byte[]>();
+              private static final ConcurrentHashMap<String, Boolean> legacyMiss = new ConcurrentHashMap<String, Boolean>();
+              private boolean safe = false;
+              private boolean logPinned = false;
               private int taps = 0;
               private long tapT = 0;
 
@@ -113,7 +164,7 @@ jobs:
               private void refreshLog() {
                   if (logView == null || logView.getVisibility() != View.VISIBLE) return;
                   StringBuilder sb = new StringBuilder();
-                  sb.append("AK log (MENU/INFO key or tap top-left 5x to hide)\n");
+                  sb.append("AK log (hides itself; MENU/INFO key or tap top-left 5x toggles; GREEN = safe mode)\n");
                   sb.append("Android ").append(Build.VERSION.RELEASE).append(" sdk ").append(Build.VERSION.SDK_INT).append(" ").append(Build.MODEL).append("\n");
                   sb.append("UA: ").append(ua).append("\n");
                   synchronized (logs) {
@@ -124,6 +175,7 @@ jobs:
               }
 
               private void toggleLog() {
+                  logPinned = true;
                   if (logView.getVisibility() == View.VISIBLE) {
                       logView.setVisibility(View.GONE);
                   } else {
@@ -135,6 +187,39 @@ jobs:
               private void inject(WebView view) {
                   if (!oldEngine) return;
                   try { view.evaluateJavascript(SHIM, null); } catch (Exception e) {}
+              }
+
+              private WebResourceResponse legacyJs(Uri u) {
+                  try {
+                      if (!oldEngine || !inApp(u)) return null;
+                      String p = u.getPath();
+                      if (p == null || !p.startsWith("/assets/") || !p.endsWith(".js")) return null;
+                      String name = p.substring(8);
+                      if (name.indexOf('/') >= 0 || legacyMiss.containsKey(name)) return null;
+                      byte[] d = legacy.get(name);
+                      if (d == null) {
+                          HttpURLConnection c = (HttpURLConnection) new URL(LEG + name).openConnection();
+                          c.setConnectTimeout(10000);
+                          c.setReadTimeout(25000);
+                          if (c.getResponseCode() != 200) { legacyMiss.put(name, Boolean.TRUE); log("legacy miss " + name + " " + c.getResponseCode()); return null; }
+                          InputStream in = c.getInputStream();
+                          ByteArrayOutputStream o = new ByteArrayOutputStream();
+                          byte[] buf = new byte[16384];
+                          int n;
+                          while ((n = in.read(buf)) > 0) o.write(buf, 0, n);
+                          in.close();
+                          d = o.toByteArray();
+                          if (d.length < 50) { legacyMiss.put(name, Boolean.TRUE); return null; }
+                          legacy.put(name, d);
+                          log("legacy js " + name);
+                      }
+                      Map<String, String> h = new HashMap<String, String>();
+                      h.put("Access-Control-Allow-Origin", "*");
+                      return new WebResourceResponse("application/javascript", "utf-8", 200, "OK", h, new ByteArrayInputStream(d));
+                  } catch (Exception e) {
+                      log("legacy fetch failed: " + e);
+                      return null;
+                  }
               }
 
               private WebResourceResponse compat(Uri u) {
@@ -216,6 +301,7 @@ jobs:
                       @Override
                       public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest req) {
                           WebResourceResponse r = compat(req.getUrl());
+                          if (r == null) r = legacyJs(req.getUrl());
                           return r != null ? r : super.shouldInterceptRequest(view, req);
                       }
                       @Override
@@ -289,6 +375,9 @@ jobs:
                           setContentView(root);
                       }
                   });
+                  SharedPreferences sp = getSharedPreferences("ak", MODE_PRIVATE);
+                  safe = sp.getBoolean("safe", false);
+                  if (safe) { try { w.setLayerType(View.LAYER_TYPE_SOFTWARE, null); } catch (Exception e) {} }
                   w.setFocusable(true);
                   w.setFocusableInTouchMode(true);
                   w.requestFocus();
@@ -302,7 +391,18 @@ jobs:
                   logView.setVisibility(View.GONE);
                   root.addView(logView, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
                   setContentView(root);
-                  log("oldEngine=" + oldEngine);
+                  log("oldEngine=" + oldEngine + " safe=" + safe);
+                  try {
+                      String cv0 = "?";
+                      Matcher m3 = Pattern.compile("Chrome/([0-9.]+)").matcher(ua);
+                      if (m3.find()) cv0 = m3.group(1);
+                      Toast.makeText(this, "AK v8 | WebView Chrome " + cv0 + " | Android " + Build.VERSION.RELEASE + " | MENU = log, GREEN = safe mode", Toast.LENGTH_LONG).show();
+                  } catch (Exception e) {}
+                  logView.setVisibility(View.VISIBLE);
+                  refreshLog();
+                  logView.postDelayed(new Runnable() {
+                      public void run() { if (logView.getVisibility() == View.VISIBLE && !logPinned) logView.setVisibility(View.GONE); }
+                  }, 15000);
                   if (b != null) { w.restoreState(b); } else { w.loadUrl(HOME); }
               }
 
@@ -310,6 +410,14 @@ jobs:
               public boolean onKeyDown(int keyCode, KeyEvent e) {
                   if (keyCode == KeyEvent.KEYCODE_MENU || keyCode == KeyEvent.KEYCODE_INFO || keyCode == KeyEvent.KEYCODE_PROG_RED) {
                       toggleLog();
+                      return true;
+                  }
+                  if (keyCode == KeyEvent.KEYCODE_PROG_GREEN) {
+                      safe = !safe;
+                      getSharedPreferences("ak", MODE_PRIVATE).edit().putBoolean("safe", safe).commit();
+                      try { w.setLayerType(safe ? View.LAYER_TYPE_SOFTWARE : View.LAYER_TYPE_NONE, null); } catch (Exception ex) {}
+                      Toast.makeText(this, safe ? "Safe mode ON (software drawing)" : "Safe mode OFF", Toast.LENGTH_LONG).show();
+                      w.reload();
                       return true;
                   }
                   return super.onKeyDown(keyCode, e);
@@ -368,6 +476,6 @@ jobs:
           cp assets/page-download.html download/index.html
           git config user.name github-actions
           git config user.email actions@users.noreply.github.com
-          git add download/AK.apk download/index.html download/compat.css
-          git commit -m "build: AK.apk v7 (final: stable shim, click fallback, popups, error log)" || echo nothing
+          git add -A download/AK.apk download/index.html download/compat.css download/legacy
+          git commit -m "build: AK.apk v8 (legacy JS for old WebViews, safe mode, startup log)" || echo nothing
           git push

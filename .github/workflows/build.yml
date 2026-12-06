@@ -8,6 +8,30 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Build compat CSS for old WebViews
+        run: |
+          mkdir -p /tmp/cp && cd /tmp/cp && npm init -y >/dev/null
+          npm i lightningcss postcss @csstools/postcss-cascade-layers
+          cat > compat.mjs <<'JS'
+          import fs from 'fs';
+          import postcss from 'postcss';
+          import layers from '@csstools/postcss-cascade-layers';
+          import {transform} from 'lightningcss';
+          const base='https://pixel-perfect-replay-12144.lovable.app';
+          const html=await (await fetch(base+'/')).text();
+          const m=html.match(/href="(\/assets\/styles-[^"]+\.css)"/);
+          if(!m) throw new Error('no stylesheet found');
+          const src=await (await fetch(base+m[1])).text();
+          let css=transform({filename:'a.css',code:Buffer.from(src),minify:false,targets:{chrome:59<<16}}).code.toString();
+          css=(await postcss([layers()]).process(css,{from:undefined})).css;
+          const root=postcss.parse(css);
+          root.walkAtRules('supports',a=>{ if(a.params.includes('-webkit-hyphens')) a.replaceWith(a.nodes); });
+          fs.writeFileSync(process.argv[2],root.toString());
+          JS
+          cd $GITHUB_WORKSPACE
+          node /tmp/cp/compat.mjs download/compat.css
+          ls -l download/compat.css
+          grep -c '@layer' download/compat.css || true
       - name: Build and sign AK.apk v3 (in-app WebView)
         run: |
           cat download/ak1.b64 download/ak2.b64 | tr -d '\n\r ' | base64 -d > /tmp/old.apk
@@ -27,12 +51,21 @@ jobs:
           import android.view.WindowManager;
           import android.webkit.WebChromeClient;
           import android.webkit.WebResourceRequest;
+          import android.webkit.WebResourceResponse;
+          import java.io.ByteArrayInputStream;
+          import java.io.InputStream;
+          import java.io.ByteArrayOutputStream;
+          import java.net.HttpURLConnection;
+          import java.net.URL;
           import android.webkit.WebSettings;
           import android.webkit.WebView;
           import android.webkit.WebViewClient;
 
           public class MainActivity extends Activity {
               private static final String HOME = "https://pixel-perfect-replay-12144.lovable.app/";
+              private static final String COMPAT = "https://ak-app-hub.github.io/ak/download/compat.css";
+              private static byte[] compatBytes;
+              private boolean oldEngine = false;
               private WebView w;
               private View cv;
               private WebChromeClient.CustomViewCallback cb;
@@ -57,7 +90,39 @@ jobs:
                   st.setDomStorageEnabled(true);
                   st.setMediaPlaybackRequiresUserGesture(false);
                   st.setMixedContentMode(WebSettings.MIXED_CONTENT_ALWAYS_ALLOW);
+                  try {
+                      java.util.regex.Matcher mm = java.util.regex.Pattern.compile("Chrome/(\\d+)").matcher(st.getUserAgentString());
+                      if (mm.find()) oldEngine = Integer.parseInt(mm.group(1)) < 111;
+                  } catch (Exception e) {}
                   w.setWebViewClient(new WebViewClient() {
+                      private WebResourceResponse compat(Uri u) {
+                          try {
+                              if (!oldEngine || !inApp(u)) return null;
+                              String p = u.getPath();
+                              if (p == null || !p.startsWith("/assets/styles-") || !p.endsWith(".css")) return null;
+                              synchronized (MainActivity.class) {
+                                  if (compatBytes == null) {
+                                      HttpURLConnection c = (HttpURLConnection) new URL(COMPAT).openConnection();
+                                      c.setConnectTimeout(10000);
+                                      c.setReadTimeout(20000);
+                                      InputStream in = c.getInputStream();
+                                      ByteArrayOutputStream o = new ByteArrayOutputStream();
+                                      byte[] buf = new byte[8192];
+                                      int n;
+                                      while ((n = in.read(buf)) > 0) o.write(buf, 0, n);
+                                      in.close();
+                                      if (o.size() > 1000) compatBytes = o.toByteArray();
+                                  }
+                              }
+                              if (compatBytes == null) return null;
+                              return new WebResourceResponse("text/css", "utf-8", new ByteArrayInputStream(compatBytes));
+                          } catch (Exception e) { return null; }
+                      }
+                      @Override
+                      public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest req) {
+                          WebResourceResponse r = compat(req.getUrl());
+                          return r != null ? r : super.shouldInterceptRequest(view, req);
+                      }
                       @Override
                       public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest req) {
                           if (!req.isForMainFrame()) return false;
@@ -135,6 +200,6 @@ jobs:
           cp assets/page-download.html download/index.html
           git config user.name github-actions
           git config user.email actions@users.noreply.github.com
-          git add download/AK.apk download/index.html
-          git commit -m "build: AK.apk v3 (in-app WebView) + download page device images" || echo nothing
+          git add download/AK.apk download/index.html download/compat.css
+          git commit -m "build: AK.apk v4 (compat CSS for old TV WebView)" || echo nothing
           git push
